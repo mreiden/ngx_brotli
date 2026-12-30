@@ -66,6 +66,14 @@ against current nginx. Differences from upstream:
   — which keys on that flag and flattens Vary — folds rather than
   doubles the line; exactly one `Vary: Accept-Encoding` in every state;
   `brotli_static always` still sends no Vary since it does not vary).
+- **`brotli_static` checks a `.br` against its file**
+  ([`brotli_static_verify_mtime`](#brotli_static_verify_mtime), default
+  `not_older`): a `.br` is served only while a regular file exists at the
+  request's own path and the `.br` is not older than it. Upstream, like
+  `gzip_static`, opens the `.br` alone, so a replaced file's old `.br`
+  keeps being served in the new file's name, and a deleted file's `.br`
+  as if the file were there. A tree that keeps `.br` files without the
+  originals needs `brotli_static_verify_mtime off`.
 - **No hooks when off everywhere** (zstd siblings' #182): the filter's
   header/body hooks and the static module's content-phase handler are
   installed only when `brotli` / `brotli_static` is parsed as anything
@@ -161,6 +169,7 @@ against current nginx. Differences from upstream:
 - [Installation](#installation)
 - [Configuration directives](#configuration-directives)
   - [`brotli_static`](#brotli_static)
+  - [`brotli_static_verify_mtime`](#brotli_static_verify_mtime)
   - [`brotli`](#brotli)
   - [`brotli_types`](#brotli_types)
   - [`brotli_buffers`](#brotli_buffers)
@@ -265,6 +274,41 @@ detection for the OpenSSL build.
 Enables or disables checking of the existence of pre-compressed files with`.br`
 extension. With the `always` value, pre-compressed file is used in all cases,
 without checking if the client supports it.
+
+### `brotli_static_verify_mtime`
+
+- **syntax**: `brotli_static_verify_mtime not_older|exact|off`
+- **default**: `not_older`
+- **context**: `http`, `server`, `location`
+
+Checks a `.br` against the file it was made from before `brotli_static`
+serves it.
+
+- `not_older`: a regular file must exist at the request's own path, and the
+  `.br` must not be older than it.
+- `exact`: the file must exist and the two modification times must be equal,
+  to the second.
+- `off`: the file is not looked at; the `.br` alone decides, as with nginx's
+  `gzip_static`.
+
+Without the check a `.br` goes on being served after its file is replaced, in
+the new file's name, and after its file is deleted, as if the file were still
+there. `not_older` catches both for any tool that writes the `.br` after the
+file. `exact` also catches a file restored from an older copy, which
+`not_older` cannot tell from a fresh one: `brotli` leaves its output with the
+input's modification time by default, and a deploy tool can stamp it the same
+way.
+
+A `.br` that fails the check is treated as absent: the request goes on to the
+file itself, which the filter module compresses per request where it is
+enabled, and no `Vary: Accept-Encoding` is emitted on its account. A request
+whose file is gone gets the 404 it would get with no `.br`. `brotli_static
+always` is held to the same rule, so a tree that keeps `.br` files without the
+originals needs `brotli_static_verify_mtime off`.
+
+The check costs one `stat()` of the file for each request a `.br` could serve.
+It goes through `open_file_cache` where the location has one, and both times
+are then as old as that cache allows.
 
 ### `brotli`
 
