@@ -307,8 +307,9 @@ always` is held to the same rule, so a tree that keeps `.br` files without the
 originals needs `brotli_static_verify_mtime off`.
 
 The check costs one `stat()` of the file for each request a `.br` could serve.
-It goes through `open_file_cache` where the location has one, and both times
-are then as old as that cache allows.
+It does not go through `open_file_cache`: a lookup there opens the file and
+keeps it open, which would hold a second cache entry for every `.br` served,
+and a file replaced since would go unnoticed until its entry expired.
 
 ### `brotli`
 

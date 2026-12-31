@@ -136,10 +136,21 @@ static ngx_int_t check_eligility(ngx_http_request_t* req) {
 
 /* brotli_static_verify_mtime: the modification time of the file the request
    names, which the .br beside it was made from. NGX_DECLINED when no
-   regular file is there. It goes through the location's open file cache
-   when there is one, as a test_only entry: a stat, no descriptor. Both
-   times are then as old as that cache lets them be, like everything else
-   it serves. */
+   regular file is there.
+
+   A stat() of the file, on every request: ngx_open_cached_file() with
+   test_only and NO cache, which is the one way it stats without opening
+   (with disable_symlinks on, nginx's wrapper opens through openat() to
+   check the path, and closes). It keeps the location's disable_symlinks.
+
+   The location's open_file_cache is left out on purpose. A lookup through
+   a cache opens the file whatever test_only says and keeps the descriptor,
+   and takes directio and read_ahead from the caller: left at zero, as a
+   metadata lookup would leave them, directio turns O_DIRECT on for the
+   cached descriptor that the file's own responses then share. It would
+   also need the file to be readable where a stat does not, hold a second
+   cache entry for every .br served, and compare against a time as old as
+   the cache allows. Asked directly, a replaced file is seen at once. */
 static ngx_int_t source_mtime(ngx_http_request_t* req,
                               ngx_http_core_loc_conf_t* location_cfg,
                               time_t* mtime) {
@@ -154,19 +165,13 @@ static ngx_int_t source_mtime(ngx_http_request_t* req,
 
   ngx_memzero(&file_info, sizeof(ngx_open_file_info_t));
   file_info.test_only = 1;
-  file_info.valid = location_cfg->open_file_cache_valid;
-  file_info.min_uses = location_cfg->open_file_cache_min_uses;
-  file_info.errors = location_cfg->open_file_cache_errors;
-  file_info.events = location_cfg->open_file_cache_events;
   if (ngx_http_set_disable_symlinks(req, location_cfg, &path, &file_info) !=
       NGX_OK) {
     return NGX_ERROR;
   }
 
-  if (ngx_open_cached_file(location_cfg->open_file_cache, &path, &file_info,
-                           req->pool) != NGX_OK) {
-    /* err 0 is the cache failing, anything else the file */
-    return file_info.err == 0 ? NGX_ERROR : NGX_DECLINED;
+  if (ngx_open_cached_file(NULL, &path, &file_info, req->pool) != NGX_OK) {
+    return NGX_DECLINED;
   }
 
   if (file_info.is_dir) return NGX_DECLINED;
