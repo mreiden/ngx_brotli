@@ -17,8 +17,14 @@
 #define NGX_HTTP_BROTLI_STATIC_ON 1
 #define NGX_HTTP_BROTLI_STATIC_ALWAYS 2
 
+/* brotli_static_verify_mtime */
+#define NGX_HTTP_BROTLI_STATIC_MTIME_OFF 0
+#define NGX_HTTP_BROTLI_STATIC_MTIME_EXACT 1
+#define NGX_HTTP_BROTLI_STATIC_MTIME_NOT_OLDER 2
+
 typedef struct {
   ngx_uint_t enable;
+  ngx_uint_t verify_mtime;
 } configuration_t;
 
 /* Cycle-owned. any_enabled is the conservative "could this cycle serve a
@@ -41,11 +47,20 @@ static ngx_conf_enum_t kBrotliStaticEnum[] = {
     {ngx_string("always"), NGX_HTTP_BROTLI_STATIC_ALWAYS},
     {ngx_null_string, 0}};
 
+static ngx_conf_enum_t kBrotliStaticMtimeEnum[] = {
+    {ngx_string("off"), NGX_HTTP_BROTLI_STATIC_MTIME_OFF},
+    {ngx_string("exact"), NGX_HTTP_BROTLI_STATIC_MTIME_EXACT},
+    {ngx_string("not_older"), NGX_HTTP_BROTLI_STATIC_MTIME_NOT_OLDER},
+    {ngx_null_string, 0}};
+
 /* << Configuration */
 
 /* >> Forward declarations */
 
 static ngx_int_t handler(ngx_http_request_t* req);
+static ngx_int_t source_mtime(ngx_http_request_t* req,
+                              ngx_http_core_loc_conf_t* location_cfg,
+                              time_t* mtime);
 static void* create_main_conf(ngx_conf_t* root_cfg);
 static void* create_conf(ngx_conf_t* root_cfg);
 static char* merge_conf(ngx_conf_t* root_cfg, void* parent, void* child);
@@ -63,6 +78,11 @@ static ngx_command_t kCommands[] = {
          NGX_CONF_TAKE1,
      set_enable_slot, NGX_HTTP_LOC_CONF_OFFSET,
      offsetof(configuration_t, enable), &kBrotliStaticEnum},
+    {ngx_string("brotli_static_verify_mtime"),
+     NGX_HTTP_MAIN_CONF | NGX_HTTP_SRV_CONF | NGX_HTTP_LOC_CONF |
+         NGX_CONF_TAKE1,
+     ngx_conf_set_enum_slot, NGX_HTTP_LOC_CONF_OFFSET,
+     offsetof(configuration_t, verify_mtime), &kBrotliStaticMtimeEnum},
     ngx_null_command};
 
 static ngx_http_module_t kModuleContext = {
@@ -112,6 +132,55 @@ static const size_t kSuffixLen = 3;
    handler() only once the .br file is confirmed. */
 static ngx_int_t check_eligility(ngx_http_request_t* req) {
   return ngx_http_brotli_accepts(req);
+}
+
+/* brotli_static_verify_mtime: the modification time of the file the request
+   names, which the .br beside it was made from. NGX_DECLINED when no
+   regular file is there.
+
+   A stat() of the file, on every request: ngx_open_cached_file() with
+   test_only and NO cache, which is the one way it stats without opening
+   (with disable_symlinks on, nginx's wrapper opens through openat() to
+   check the path, and closes). It keeps the location's disable_symlinks.
+
+   The location's open_file_cache is left out on purpose. A lookup through
+   a cache opens the file whatever test_only says and keeps the descriptor,
+   and takes directio and read_ahead from the caller: left at zero, as a
+   metadata lookup would leave them, directio turns O_DIRECT on for the
+   cached descriptor that the file's own responses then share. It would
+   also need the file to be readable where a stat does not, hold a second
+   cache entry for every .br served, and compare against a time as old as
+   the cache allows. Asked directly, a replaced file is seen at once. */
+static ngx_int_t source_mtime(ngx_http_request_t* req,
+                              ngx_http_core_loc_conf_t* location_cfg,
+                              time_t* mtime) {
+  u_char* last;
+  size_t root;
+  ngx_str_t path;
+  ngx_open_file_info_t file_info;
+
+  last = ngx_http_map_uri_to_path(req, &path, &root, 0);
+  if (last == NULL) return NGX_ERROR;
+  path.len = last - path.data;
+
+  ngx_memzero(&file_info, sizeof(ngx_open_file_info_t));
+  file_info.test_only = 1;
+  if (ngx_http_set_disable_symlinks(req, location_cfg, &path, &file_info) !=
+      NGX_OK) {
+    return NGX_ERROR;
+  }
+
+  if (ngx_open_cached_file(NULL, &path, &file_info, req->pool) != NGX_OK) {
+    return NGX_DECLINED;
+  }
+
+  if (file_info.is_dir) return NGX_DECLINED;
+#if !(NGX_WIN32)
+  if (!file_info.is_file) return NGX_DECLINED;
+#endif
+
+  *mtime = file_info.mtime;
+  return NGX_OK;
 }
 
 static ngx_int_t handler(ngx_http_request_t* req) {
@@ -221,6 +290,42 @@ static ngx_int_t handler(ngx_http_request_t* req) {
   }
 #endif
 
+  /* brotli_static_verify_mtime compares two modification times, the .br's
+     and that of the file the request names, and nothing else. Off, the
+     default, the file is not looked at: the .br of a file that was since
+     replaced keeps being served in the new file's name, and the .br of a
+     deleted file as if the file were there (gzip_static does both).
+     "not_older" wants a regular file there and a .br whose time is not
+     earlier than the file's; "exact" wants the times equal, which is how
+     `brotli` leaves its output and how a deploy tool that stamps its .br
+     files does. A file replaced by one that carries the same time passes
+     "exact", and one that carries an earlier time passes "not_older".
+     A .br that fails is like one that is not there: no Vary is
+     earned and the request goes on to the file itself, which the filter
+     module compresses per request. "always" is held to it too. */
+  if (cfg->verify_mtime != NGX_HTTP_BROTLI_STATIC_MTIME_OFF) {
+    time_t src_mtime = 0;
+
+    rc = source_mtime(req, location_cfg, &src_mtime);
+    if (rc == NGX_ERROR) return NGX_HTTP_INTERNAL_SERVER_ERROR;
+    if (rc == NGX_DECLINED) {
+      ngx_log_debug1(NGX_LOG_DEBUG_HTTP, log, 0,
+                     "brotli static: no file for \"%s\", not served",
+                     path.data);
+      return NGX_DECLINED;
+    }
+
+    if (cfg->verify_mtime == NGX_HTTP_BROTLI_STATIC_MTIME_EXACT
+            ? file_info.mtime != src_mtime
+            : file_info.mtime < src_mtime) {
+      ngx_log_debug3(NGX_LOG_DEBUG_HTTP, log, 0,
+                     "brotli static: \"%s\" is stale (its mtime %T, its "
+                     "file's %T), not served",
+                     path.data, file_info.mtime, src_mtime);
+      return NGX_DECLINED;
+    }
+  }
+
   /* The .br is proven usable: the URI genuinely varies, so the header
      goes out now (parent #163's by-construction emission at #202's
      placement) — on the serve path AND on the non-accepting decline
@@ -321,6 +426,7 @@ static void* create_conf(ngx_conf_t* root_cfg) {
   cfg = ngx_palloc(root_cfg->pool, sizeof(configuration_t));
   if (cfg == NULL) return NULL;
   cfg->enable = NGX_CONF_UNSET_UINT;
+  cfg->verify_mtime = NGX_CONF_UNSET_UINT;
   return cfg;
 }
 
@@ -329,6 +435,8 @@ static char* merge_conf(ngx_conf_t* root_cfg, void* parent, void* child) {
   configuration_t* cfg = child;
   ngx_conf_merge_uint_value(cfg->enable, prev->enable,
                             NGX_HTTP_BROTLI_STATIC_OFF);
+  ngx_conf_merge_uint_value(cfg->verify_mtime, prev->verify_mtime,
+                            NGX_HTTP_BROTLI_STATIC_MTIME_OFF);
 
   /* No gzip_vary-off warning here anymore (parent #163): the "on"-mode
      handler emits "Vary: Accept-Encoding" itself via

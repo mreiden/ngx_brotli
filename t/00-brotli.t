@@ -39,6 +39,15 @@ our $br = do {
 our $gz;
 gzip(\$src => \$gz) or die "gzip failed";
 
+# The sanitized CI build aborts on any undefined behaviour, nginx core's
+# own included, and core has such sites on its debug-log path (see
+# tools/ci-build.sh). A block that needs the debug log skips there.
+our $sanitized = 0;
+if (defined $ENV{'TEST_NGINX_BINARY'}) {
+    my $v = `"$ENV{'TEST_NGINX_BINARY'}" -V 2>&1`;
+    $sanitized = 1 if defined $v && $v =~ /-fsanitize=/;
+}
+
 no_long_string();
 log_level 'warn';
 repeat_each(1);
@@ -1066,3 +1075,316 @@ Accept-Encoding: br
 !Content-Encoding
 --- no_error_log
 [error]
+
+
+
+=== TEST 44a: verify_mtime exact serves a .br that has its file's mtime
+--- config
+    location /st/ {
+        brotli_static on;
+        brotli_static_verify_mtime exact;
+    }
+--- user_files eval
+[ [ "st/hello.js" => $::src, '202601020304.05' ],
+  [ "st/hello.js.br" => $::br, '202601020304.05' ] ]
+--- request
+GET /st/hello.js
+--- more_headers
+Accept-Encoding: br
+--- response_headers
+Content-Encoding: br
+--- response_body eval
+$::br
+--- no_error_log
+[error]
+
+
+
+=== TEST 44b: exact declines a .br older than its file: the file, no Vary
+# the file was replaced after its .br was written. A .br that fails is
+# like one that is not there, so it earns no Vary either.
+--- config
+    location /st/ {
+        brotli_static on;
+        brotli_static_verify_mtime exact;
+    }
+--- user_files eval
+[ [ "st/hello.js" => $::src, '202601020304.06' ],
+  [ "st/hello.js.br" => $::br, '202601020304.05' ] ]
+--- request
+GET /st/hello.js
+--- more_headers
+Accept-Encoding: br
+--- raw_response_headers_unlike: Content-Encoding|Vary
+--- response_body eval
+$::src
+--- no_error_log
+[error]
+
+
+
+=== TEST 44c: exact declines a .br NEWER than its file (a restored older copy)
+--- config
+    location /st/ {
+        brotli_static on;
+        brotli_static_verify_mtime exact;
+    }
+--- user_files eval
+[ [ "st/hello.js" => $::src, '202601020304.04' ],
+  [ "st/hello.js.br" => $::br, '202601020304.05' ] ]
+--- request
+GET /st/hello.js
+--- more_headers
+Accept-Encoding: br
+--- raw_response_headers_unlike: Content-Encoding|Vary
+--- response_body eval
+$::src
+--- no_error_log
+[error]
+
+
+
+=== TEST 44d: not_older serves a .br written after its file
+--- config
+    location /st/ {
+        brotli_static on;
+        brotli_static_verify_mtime not_older;
+    }
+--- user_files eval
+[ [ "st/hello.js" => $::src, '202601020304.04' ],
+  [ "st/hello.js.br" => $::br, '202601020304.05' ] ]
+--- request
+GET /st/hello.js
+--- more_headers
+Accept-Encoding: br
+--- response_headers
+Content-Encoding: br
+--- response_body eval
+$::br
+--- no_error_log
+[error]
+
+
+
+=== TEST 44e: not_older declines a .br older than its file
+--- config
+    location /st/ {
+        brotli_static on;
+        brotli_static_verify_mtime not_older;
+    }
+--- user_files eval
+[ [ "st/hello.js" => $::src, '202601020304.06' ],
+  [ "st/hello.js.br" => $::br, '202601020304.05' ] ]
+--- request
+GET /st/hello.js
+--- more_headers
+Accept-Encoding: br
+--- raw_response_headers_unlike: Content-Encoding|Vary
+--- response_body eval
+$::src
+--- no_error_log
+[error]
+
+
+
+=== TEST 44f: exact does not serve the .br of a file that is gone
+--- config
+    location /st/ {
+        brotli_static on;
+        brotli_static_verify_mtime exact;
+    }
+--- user_files eval
+[ [ "st/hello.js.br" => $::br, '202601020304.05' ] ]
+--- request
+GET /st/hello.js
+--- more_headers
+Accept-Encoding: br
+--- error_code: 404
+--- raw_response_headers_unlike: Content-Encoding
+
+
+
+=== TEST 44g: not_older does not serve it either
+--- config
+    location /st/ {
+        brotli_static on;
+        brotli_static_verify_mtime not_older;
+    }
+--- user_files eval
+[ [ "st/hello.js.br" => $::br, '202601020304.05' ] ]
+--- request
+GET /st/hello.js
+--- more_headers
+Accept-Encoding: br
+--- error_code: 404
+--- raw_response_headers_unlike: Content-Encoding
+
+
+
+=== TEST 44h: off serves the .br of a file that is gone
+# the control for 44f and 44g: turned off, the .br is all the handler
+# opens.
+--- config
+    location /st/ {
+        brotli_static on;
+        brotli_static_verify_mtime off;
+    }
+--- user_files eval
+[ [ "st/hello.js.br" => $::br, '202601020304.05' ] ]
+--- request
+GET /st/hello.js
+--- more_headers
+Accept-Encoding: br
+--- response_headers
+Content-Encoding: br
+--- response_body eval
+$::br
+--- no_error_log
+[error]
+
+
+
+=== TEST 44i: off serves a .br older than its file
+# the control for 44b and 44e.
+--- config
+    location /st/ {
+        brotli_static on;
+        brotli_static_verify_mtime off;
+    }
+--- user_files eval
+[ [ "st/hello.js" => $::src, '202601020304.06' ],
+  [ "st/hello.js.br" => $::br, '202601020304.05' ] ]
+--- request
+GET /st/hello.js
+--- more_headers
+Accept-Encoding: br
+--- response_headers
+Content-Encoding: br
+--- response_body eval
+$::br
+--- no_error_log
+[error]
+
+
+
+=== TEST 44j: always is held to the rule too
+--- config
+    location /st/ {
+        brotli_static always;
+        brotli_static_verify_mtime exact;
+    }
+--- user_files eval
+[ [ "st/hello.js" => $::src, '202601020304.06' ],
+  [ "st/hello.js.br" => $::br, '202601020304.05' ] ]
+--- request
+GET /st/hello.js
+--- raw_response_headers_unlike: Content-Encoding
+--- response_body eval
+$::src
+--- no_error_log
+[error]
+
+
+
+=== TEST 44k: with no directive a .br older than its file is served
+# 44k to 44m are the default, which is off: the file is not looked at.
+# 44e, 44g and 44f are what the other two values do with the same trees.
+--- config
+    location /st/ {
+        brotli_static on;
+    }
+--- user_files eval
+[ [ "st/hello.js" => $::src, '202601020304.06' ],
+  [ "st/hello.js.br" => $::br, '202601020304.05' ] ]
+--- request
+GET /st/hello.js
+--- more_headers
+Accept-Encoding: br
+--- response_headers
+Content-Encoding: br
+--- response_body eval
+$::br
+--- no_error_log
+[error]
+
+
+
+=== TEST 44l: with no directive the .br of a file that is gone is served
+--- config
+    location /st/ {
+        brotli_static on;
+    }
+--- user_files eval
+[ [ "st/hello.js.br" => $::br, '202601020304.05' ] ]
+--- request
+GET /st/hello.js
+--- more_headers
+Accept-Encoding: br
+--- response_headers
+Content-Encoding: br
+--- response_body eval
+$::br
+--- no_error_log
+[error]
+
+
+
+=== TEST 44m: with no directive, always serves a tree that keeps only the .br
+--- config
+    location /st/ {
+        brotli_static always;
+    }
+--- user_files eval
+[ [ "st/hello.js.br" => $::br, '202601020304.05' ] ]
+--- request
+GET /st/hello.js
+--- response_headers
+Content-Encoding: br
+--- response_body eval
+$::br
+--- no_error_log
+[error]
+
+
+
+=== TEST 44n: the value is one of not_older, exact and off
+--- config
+    location /st/ {
+        brotli_static on;
+        brotli_static_verify_mtime on;
+    }
+--- must_die
+--- error_log
+invalid value "on"
+
+
+
+=== TEST 44o: the check stats the file and leaves it out of open_file_cache
+# with a cache, ngx_open_cached_file() opens what it is asked about and
+# keeps the descriptor, test_only or not, and turns O_DIRECT on for a
+# lookup that left directio at zero. The check asks without the cache:
+# the .br gets its cache entry and the file gets none. The witness is
+# the debug log, so the block skips under the sanitized build.
+--- skip_eval
+5: $::sanitized
+--- log_level: debug
+--- config
+    open_file_cache max=10 inactive=60s;
+    open_file_cache_valid 60s;
+    location /st/ {
+        brotli_static on;
+        brotli_static_verify_mtime not_older;
+    }
+--- user_files eval
+[ [ "st/hello.js" => $::src, '202601020304.05' ],
+  [ "st/hello.js.br" => $::br, '202601020304.05' ] ]
+--- request
+GET /st/hello.js
+--- more_headers
+Accept-Encoding: br
+--- response_headers
+Content-Encoding: br
+--- error_log eval
+qr/cached open file: [^,]*hello\.js\.br, fd:/
+--- no_error_log eval
+[qr/cached open file: [^,]*hello\.js, fd:/, qr/\[error\]/]
