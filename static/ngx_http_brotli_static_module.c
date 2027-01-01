@@ -290,15 +290,17 @@ static ngx_int_t handler(ngx_http_request_t* req) {
   }
 #endif
 
-  /* brotli_static_verify_mtime: the .br is served only for a file that is
-     still there and still the one it was made from, going by the two
-     modification times. Turned off, the .br of a file that was since
+  /* brotli_static_verify_mtime compares two modification times, the .br's
+     and that of the file the request names, and nothing else. Off, the
+     default, the file is not looked at: the .br of a file that was since
      replaced keeps being served in the new file's name, and the .br of a
      deleted file as if the file were there (gzip_static does both).
-     "not_older", the default, accepts a .br written at or after its
-     file's time; "exact" wants the times equal, which is how `brotli`
-     leaves its output and how a deploy tool that stamps its .br files
-     does. A .br that fails is like one that is not there: no Vary is
+     "not_older" wants a regular file there and a .br whose time is not
+     earlier than the file's; "exact" wants the times equal, which is how
+     `brotli` leaves its output and how a deploy tool that stamps its .br
+     files does. A file replaced by one that carries the same time passes
+     "exact", and one that carries an earlier time passes "not_older".
+     A .br that fails is like one that is not there: no Vary is
      earned and the request goes on to the file itself, which the filter
      module compresses per request. "always" is held to it too. */
   if (cfg->verify_mtime != NGX_HTTP_BROTLI_STATIC_MTIME_OFF) {
@@ -434,7 +436,7 @@ static char* merge_conf(ngx_conf_t* root_cfg, void* parent, void* child) {
   ngx_conf_merge_uint_value(cfg->enable, prev->enable,
                             NGX_HTTP_BROTLI_STATIC_OFF);
   ngx_conf_merge_uint_value(cfg->verify_mtime, prev->verify_mtime,
-                            NGX_HTTP_BROTLI_STATIC_MTIME_NOT_OLDER);
+                            NGX_HTTP_BROTLI_STATIC_MTIME_OFF);
 
   /* No gzip_vary-off warning here anymore (parent #163): the "on"-mode
      handler emits "Vary: Accept-Encoding" itself via

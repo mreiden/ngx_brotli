@@ -493,7 +493,6 @@ substr($::br, 0, 10)
     }
 --- user_files eval
 [ [ "page/x.shtml" => qq{before[<!--#include virtual="/inc/empty.txt" -->]after\n} ],
-  [ "inc/empty.txt" => "the file the empty sidecar stands for\n" ],
   [ "inc/empty.txt.br" => "" ] ]
 --- request
 GET /page/x.shtml
@@ -1287,34 +1286,15 @@ $::src
 
 
 
-=== TEST 44k: with no directive the rule is not_older: an older .br is declined
-# 44k to 44m are the default; 44h and 44i are what "off" does instead.
+=== TEST 44k: with no directive a .br older than its file is served
+# 44k to 44m are the default, which is off: the file is not looked at.
+# 44e, 44g and 44f are what the other two values do with the same trees.
 --- config
     location /st/ {
         brotli_static on;
     }
 --- user_files eval
 [ [ "st/hello.js" => $::src, '202601020304.06' ],
-  [ "st/hello.js.br" => $::br, '202601020304.05' ] ]
---- request
-GET /st/hello.js
---- more_headers
-Accept-Encoding: br
---- raw_response_headers_unlike: Content-Encoding|Vary
---- response_body eval
-$::src
---- no_error_log
-[error]
-
-
-
-=== TEST 44l: with no directive a .br written after its file is served
---- config
-    location /st/ {
-        brotli_static on;
-    }
---- user_files eval
-[ [ "st/hello.js" => $::src, '202601020304.04' ],
   [ "st/hello.js.br" => $::br, '202601020304.05' ] ]
 --- request
 GET /st/hello.js
@@ -1329,7 +1309,7 @@ $::br
 
 
 
-=== TEST 44m: with no directive the .br of a file that is gone is not served
+=== TEST 44l: with no directive the .br of a file that is gone is served
 --- config
     location /st/ {
         brotli_static on;
@@ -1340,8 +1320,30 @@ $::br
 GET /st/hello.js
 --- more_headers
 Accept-Encoding: br
---- error_code: 404
---- raw_response_headers_unlike: Content-Encoding
+--- response_headers
+Content-Encoding: br
+--- response_body eval
+$::br
+--- no_error_log
+[error]
+
+
+
+=== TEST 44m: with no directive, always serves a tree that keeps only the .br
+--- config
+    location /st/ {
+        brotli_static always;
+    }
+--- user_files eval
+[ [ "st/hello.js.br" => $::br, '202601020304.05' ] ]
+--- request
+GET /st/hello.js
+--- response_headers
+Content-Encoding: br
+--- response_body eval
+$::br
+--- no_error_log
+[error]
 
 
 
@@ -1371,6 +1373,7 @@ invalid value "on"
     open_file_cache_valid 60s;
     location /st/ {
         brotli_static on;
+        brotli_static_verify_mtime not_older;
     }
 --- user_files eval
 [ [ "st/hello.js" => $::src, '202601020304.05' ],
